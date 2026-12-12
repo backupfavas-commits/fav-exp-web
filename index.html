@@ -5075,5 +5075,14 @@ if (state.rateUpdatedDate !== todayStr()) {
   fetchLiveRate(false);
 }
 </script>
+<script>
+/* Web-only open counter (not in Android app) */
+try {
+  if (!sessionStorage.getItem("fav_counted")) {
+    sessionStorage.setItem("fav_counted", "1");
+    fetch("https://abacus.jasoncameron.dev/hit/fav-exp-9f3k2/web-opens").catch(function(){});
+  }
+} catch (e) {}
+</script>
 </body>
 </html>
