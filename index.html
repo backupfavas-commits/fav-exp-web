@@ -2233,6 +2233,7 @@ function cloneDefaultCategories() {
 function defaultState() {
   return {
     theme: "system",
+    _deleted: {},
     displayCurrency: "SAR",
     sarToInr: 22.50,
     rateUpdatedDate: "",
@@ -2327,6 +2328,17 @@ function saveState() {
   localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
   if (!window.__applyingRemote && typeof scheduleSyncPush === "function") scheduleSyncPush();
 }
+/* Deletion tombstones: remember what was deleted (and when) so sync
+   merge never resurrects it from another phone's older copy. */
+function markDeleted(kind, id) {
+  if (!id) return;
+  if (!state._deleted || typeof state._deleted !== "object") state._deleted = {};
+  if (!state._deleted[kind]) state._deleted[kind] = {};
+  state._deleted[kind][id] = Date.now();
+}
+function clearDeleted(kind, id) {
+  if (state._deleted && state._deleted[kind]) delete state._deleted[kind][id];
+}
 
 function haptic(ms = 10) {
   if (navigator.vibrate) {
@@ -2414,6 +2426,7 @@ function addCategoryInternal(name, emoji, silent = false) {
     return existing;
   }
   const newCat = { id: clean, emoji: String(emoji || "🏷️").trim() || "🏷️", subs: [] };
+  clearDeleted("categories", clean);
   state.categories.push(newCat);
   saveState();
   populateCategorySelects();
@@ -2435,6 +2448,7 @@ function addSubcategoryInternal(catId, subName, silent = false) {
     if (!silent) showToast(`"${exists}" already exists`);
     return exists;
   }
+  clearDeleted("subcategories", catObj.id + "::" + clean);
   catObj.subs.push(clean);
   saveState();
   return clean;
@@ -2445,6 +2459,7 @@ function deleteCategoryByName(catName) {
   const idx = state.categories.findIndex(c => c.id.toLowerCase() === String(catName || "").toLowerCase());
   if (idx === -1) return false;
   const removedId = state.categories[idx].id;
+  markDeleted("categories", removedId);
   state.categories.splice(idx, 1);
   const fallbackCat = findCategory("Other") ? "Other" : state.categories[0].id;
   state.expenses.forEach(e => {
@@ -2454,7 +2469,7 @@ function deleteCategoryByName(catName) {
     }
   });
   Object.keys(state.categoryBudgets).forEach(k => {
-    if (parseBudgetKey(k).cat === removedId) delete state.categoryBudgets[k];
+    if (parseBudgetKey(k).cat === removedId) { markDeleted("budgets", k); delete state.categoryBudgets[k]; }
   });
   saveState();
   populateCategorySelects();
@@ -2468,7 +2483,9 @@ function deleteSubcategoryByName(catName, subName) {
   const sIdx = catObj.subs.findIndex(s => s.toLowerCase() === String(subName || "").toLowerCase());
   if (sIdx === -1) return false;
   const removedSub = catObj.subs[sIdx];
+  markDeleted("subcategories", catObj.id + "::" + removedSub);
   catObj.subs.splice(sIdx, 1);
+  markDeleted("budgets", makeBudgetKey(catObj.id, removedSub));
   delete state.categoryBudgets[makeBudgetKey(catObj.id, removedSub)];
   saveState();
   renderAll();
@@ -3237,6 +3254,7 @@ function editFromInspector(id) {
 
 function deleteFromInspector(id) {
   haptic(12);
+  markDeleted("expenses", id);
   state.expenses = state.expenses.filter(e => e.id !== id);
   saveState();
   renderAll();
@@ -3292,10 +3310,10 @@ function saveExpense() {
 
   if (id) {
     const idx = state.expenses.findIndex(e => e.id === id);
-    if (idx !== -1) state.expenses[idx] = { id, title, amount, currency, category, subcategory, date, note };
+    if (idx !== -1) state.expenses[idx] = { id, title, amount, currency, category, subcategory, date, note, _updatedAt: Date.now() };
     showToast("Expense updated");
   } else {
-    state.expenses.unshift({ id: "exp_" + Date.now(), title, amount, currency, category, subcategory, date, note });
+    state.expenses.unshift({ id: "exp_" + Date.now(), title, amount, currency, category, subcategory, date, note, _updatedAt: Date.now() });
     showToast("Expense added");
   }
   saveState();
@@ -3305,6 +3323,7 @@ function saveExpense() {
 
 function deleteExpense() {
   const id = document.getElementById("expId").value;
+  markDeleted("expenses", id);
   state.expenses = state.expenses.filter(e => e.id !== id);
   saveState();
   closeModal("expenseModal");
@@ -3333,10 +3352,10 @@ function saveSavings() {
 
   if (id) {
     const idx = state.savings.findIndex(g => g.id === id);
-    if (idx !== -1) state.savings[idx] = { id, name, current, target, emoji };
+    if (idx !== -1) state.savings[idx] = { id, name, current, target, emoji, _updatedAt: Date.now() };
     showToast("Savings updated");
   } else {
-    state.savings.push({ id: "sav_" + Date.now(), name, current, target, emoji });
+    state.savings.push({ id: "sav_" + Date.now(), name, current, target, emoji, _updatedAt: Date.now() });
     showToast("Savings goal added");
   }
   saveState();
@@ -3346,6 +3365,7 @@ function saveSavings() {
 
 function deleteSavings() {
   const id = document.getElementById("savId").value;
+  markDeleted("savings", id);
   state.savings = state.savings.filter(g => g.id !== id);
   saveState();
   closeModal("savingsModal");
@@ -3375,10 +3395,10 @@ function saveInvestment() {
   state.investments = state.investments || [];
   if (id) {
     const idx = state.investments.findIndex(i => i.id === id);
-    if (idx !== -1) state.investments[idx] = { id, name, amount, currency, date };
+    if (idx !== -1) state.investments[idx] = { id, name, amount, currency, date, _updatedAt: Date.now() };
     showToast("Investment updated");
   } else {
-    state.investments.push({ id: "inv_" + Date.now(), name, amount, currency, date });
+    state.investments.push({ id: "inv_" + Date.now(), name, amount, currency, date, _updatedAt: Date.now() });
     showToast("Investment logged");
   }
   saveState();
@@ -3388,6 +3408,7 @@ function saveInvestment() {
 
 function deleteInvestment() {
   const id = document.getElementById("invId").value;
+  markDeleted("investments", id);
   state.investments = (state.investments || []).filter(i => i.id !== id);
   saveState();
   closeModal("invModal");
@@ -3431,8 +3452,10 @@ function saveCategoryBudget() {
   if (!lim || lim <= 0) { showToast("Enter a valid limit"); return; }
   const newKey = makeBudgetKey(cat, sub);
   if (origKey && origKey !== newKey) {
+    markDeleted("budgets", origKey);
     delete state.categoryBudgets[origKey];
   }
+  clearDeleted("budgets", newKey);
   state.categoryBudgets[newKey] = lim;
   saveState();
   closeModal("catBudgetModal");
@@ -3445,6 +3468,7 @@ function deleteCategoryBudget() {
   const cat = document.getElementById("catBudgetSelect").value;
   const sub = document.getElementById("catBudgetSubSelect").value;
   const key = origKey || makeBudgetKey(cat, sub);
+  markDeleted("budgets", key);
   delete state.categoryBudgets[key];
   saveState();
   closeModal("catBudgetModal");
@@ -3788,7 +3812,8 @@ async function executeActions(actions) {
         category: finalCat,
         subcategory: finalSub,
         date: act.date || todayStr(),
-        note: String(act.note || "Added by Fav AI").trim()
+        note: String(act.note || "Added by Fav AI").trim(),
+        _updatedAt: Date.now()
       };
       state.expenses.unshift(newExp);
       mutated = true;
@@ -3821,6 +3846,7 @@ async function executeActions(actions) {
       }
       if (act.date) target.date = act.date;
       if (act.note !== undefined) target.note = String(act.note);
+      target._updatedAt = Date.now();
       mutated = true;
       messages.push(`Updated "${target.title}" to ${target.currency} ${target.amount} (${target.category}${target.subcategory ? ` › ${target.subcategory}` : ""}).`);
       cards.push({
@@ -3838,6 +3864,7 @@ async function executeActions(actions) {
         messages.push("No matching expense found to delete.");
         continue;
       }
+      markDeleted("expenses", target.id);
       state.expenses = state.expenses.filter(e => e.id !== target.id);
       mutated = true;
       messages.push(`Deleted "${target.title}" (${target.currency} ${target.amount}).`);
@@ -3974,6 +4001,7 @@ async function executeActions(actions) {
         return p.cat.toLowerCase() === catId.toLowerCase() && p.sub.toLowerCase() === sub.toLowerCase();
       });
       if (targetKey) {
+        markDeleted("budgets", targetKey);
         delete state.categoryBudgets[targetKey];
         mutated = true;
         const p = parseBudgetKey(targetKey);
@@ -4012,7 +4040,7 @@ async function executeActions(actions) {
           tapTarget: ""
         });
       } else {
-        const g = { id: "sav_" + Date.now() + "_" + Math.floor(Math.random() * 1000), name, current, target, emoji };
+        const g = { id: "sav_" + Date.now() + "_" + Math.floor(Math.random() * 1000), name, current, target, emoji, _updatedAt: Date.now() };
         state.savings.push(g);
         mutated = true;
         messages.push(`Created savings goal "${g.emoji} ${g.name}" (Target: ${fmtMoney(g.target)}).`);
@@ -4059,6 +4087,7 @@ async function executeActions(actions) {
         messages.push(`Savings goal "${act.name}" not found.`);
         continue;
       }
+      markDeleted("savings", g.id);
       state.savings = state.savings.filter(x => x.id !== g.id);
       mutated = true;
       messages.push(`Deleted savings goal "${g.name}".`);
@@ -4822,22 +4851,80 @@ async function findSyncFile() {
   const data = await res.json();
   return (data.files && data.files[0]) || null;
 }
-function mergeById(localArr, remoteArr) {
-  const map = new Map();
-  (Array.isArray(localArr) ? localArr : []).forEach(x => { if (x && x.id) map.set(x.id, x); });
-  (Array.isArray(remoteArr) ? remoteArr : []).forEach(x => { if (x && x.id) map.set(x.id, x); });
-  return [...map.values()];
+function unionTombstones(a, b) {
+  const out = {};
+  [a, b].forEach(src => {
+    if (!src || typeof src !== "object") return;
+    Object.keys(src).forEach(kind => {
+      if (!out[kind]) out[kind] = {};
+      Object.entries(src[kind] || {}).forEach(([id, ts]) => {
+        if (!out[kind][id] || ts > out[kind][id]) out[kind][id] = ts;
+      });
+    });
+  });
+  // Prune tombstones older than 180 days.
+  const cutoff = Date.now() - 180 * 24 * 3600 * 1000;
+  Object.keys(out).forEach(kind => {
+    Object.keys(out[kind]).forEach(id => { if (out[kind][id] < cutoff) delete out[kind][id]; });
+  });
+  return out;
 }
-function applyRemoteState(remoteState, mergeLocal) {
-  const local = state;
-  let next = { ...defaultState(), ...remoteState, categories: normalizeCategories(remoteState.categories) };
-  if (mergeLocal) {
-    next.expenses = mergeById(local.expenses, next.expenses);
-    next.savings = mergeById(local.savings, next.savings);
-    next.investments = mergeById(local.investments, next.investments);
-  }
+function mergeCollection(localArr, remoteArr, deletedMap) {
+  const map = new Map();
+  const put = (item) => {
+    if (!item || !item.id) return;
+    const prev = map.get(item.id);
+    if (!prev || (item._updatedAt || 0) >= (prev._updatedAt || 0)) map.set(item.id, item);
+  };
+  (Array.isArray(localArr) ? localArr : []).forEach(put);
+  (Array.isArray(remoteArr) ? remoteArr : []).forEach(put);
+  return [...map.values()].filter(item => {
+    const deletedAt = deletedMap && deletedMap[item.id];
+    // Deleted wins unless the item was edited/created after the deletion.
+    return !deletedAt || (item._updatedAt || 0) > deletedAt;
+  });
+}
+function mergeCategories(localCats, remoteCats, deleted) {
+  const map = new Map();
+  const put = (cat) => {
+    if (!cat || !cat.id) return;
+    const prev = map.get(cat.id);
+    if (prev) {
+      const subs = [...new Set([...(prev.subs || []), ...(cat.subs || [])])];
+      map.set(cat.id, { ...prev, ...cat, subs });
+    } else {
+      map.set(cat.id, { ...cat, subs: [...(cat.subs || [])] });
+    }
+  };
+  (Array.isArray(localCats) ? localCats : []).forEach(put);
+  (Array.isArray(remoteCats) ? remoteCats : []).forEach(put);
+  const deletedCats = (deleted && deleted.categories) || {};
+  const deletedSubs = (deleted && deleted.subcategories) || {};
+  return [...map.values()]
+    .filter(cat => !deletedCats[cat.id])
+    .map(cat => ({ ...cat, subs: (cat.subs || []).filter(sub => !deletedSubs[cat.id + "::" + sub]) }));
+}
+function mergeStates(local, remote, preferRemoteScalars) {
+  const deleted = unionTombstones(local._deleted, remote._deleted);
+  const base = preferRemoteScalars ? remote : local;
+  const other = preferRemoteScalars ? local : remote;
+  const budgets = { ...(other.categoryBudgets || {}), ...(base.categoryBudgets || {}) };
+  Object.keys((deleted && deleted.budgets) || {}).forEach(k => delete budgets[k]);
+  return {
+    ...defaultState(),
+    ...other,
+    ...base,
+    categories: normalizeCategories(mergeCategories(local.categories, remote.categories, deleted)),
+    categoryBudgets: budgets,
+    expenses: mergeCollection(local.expenses, remote.expenses, deleted.expenses),
+    savings: mergeCollection(local.savings, remote.savings, deleted.savings),
+    investments: mergeCollection(local.investments, remote.investments, deleted.investments),
+    _deleted: deleted
+  };
+}
+function applyMergedState(merged) {
   window.__applyingRemote = true;
-  state = next;
+  state = merged;
   localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
   window.__applyingRemote = false;
   applyTheme();
@@ -4845,55 +4932,81 @@ function applyRemoteState(remoteState, mergeLocal) {
   renderAll();
   refreshAuthUI();
 }
+async function fetchRemotePayload() {
+  const file = await findSyncFile();
+  if (!file) return null;
+  const res = await driveFetch("https://www.googleapis.com/drive/v3/files/" + file.id + "?alt=media");
+  if (!res.ok) throw new Error("Drive download failed (" + res.status + ")");
+  const payload = await res.json();
+  if (!payload || !payload.state) return null;
+  return { fileId: file.id, payload };
+}
+async function uploadState(stateToUpload, fileId) {
+  const updatedAt = Date.now();
+  const payload = JSON.stringify({ app: "fav-exp", version: 2, updatedAt, deviceId: deviceId(), state: stateToUpload });
+  let res;
+  if (fileId) {
+    res = await driveFetch("https://www.googleapis.com/upload/drive/v3/files/" + fileId + "?uploadType=media", {
+      method: "PATCH", headers: { "Content-Type": "application/json" }, body: payload
+    });
+  } else {
+    const boundary = "fav" + Math.random().toString(36).slice(2);
+    const body = "--" + boundary + "\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n" +
+      JSON.stringify({ name: SYNC_FILE_NAME, parents: ["appDataFolder"] }) +
+      "\r\n--" + boundary + "\r\nContent-Type: application/json\r\n\r\n" + payload + "\r\n--" + boundary + "--";
+    res = await driveFetch("https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id", {
+      method: "POST", headers: { "Content-Type": "multipart/related; boundary=" + boundary }, body
+    });
+  }
+  if (!res.ok) throw new Error("Drive upload failed (" + res.status + ")");
+  const saved = await res.json().catch(() => ({}));
+  setSyncMeta({ updatedAt, fileId: saved.id || fileId });
+  return updatedAt;
+}
 async function pullSync(force) {
   if (!getAuthUser() || syncBusy) return false;
   if (!force && Date.now() - lastPullAt < 30000) return false;
   lastPullAt = Date.now();
-  const file = await findSyncFile();
-  if (!file) return false;
-  const res = await driveFetch("https://www.googleapis.com/drive/v3/files/" + file.id + "?alt=media");
-  if (!res.ok) throw new Error("Drive download failed (" + res.status + ")");
-  const payload = await res.json();
-  if (!payload || !payload.state) return false;
-  const meta = syncMeta();
-  if (payload.deviceId === deviceId()) { setSyncMeta({ ...meta, fileId: file.id }); return false; }
-  if ((payload.updatedAt || 0) > (meta.updatedAt || 0)) {
-    applyRemoteState(payload.state, !meta.updatedAt);
-    setSyncMeta({ updatedAt: payload.updatedAt, fileId: file.id });
-    setSyncStatus("Synced from your other phone · " + new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }));
-    showToast("Synced from your other phone");
-    return true;
+  syncBusy = true;
+  try {
+    const remote = await fetchRemotePayload();
+    if (!remote) return false;
+    const meta = syncMeta();
+    const preferRemote = (remote.payload.updatedAt || 0) > (meta.updatedAt || 0);
+    const merged = mergeStates(state, remote.payload.state, preferRemote);
+    const localChanged = JSON.stringify(merged) !== JSON.stringify(state);
+    const remoteChanged = JSON.stringify(merged) !== JSON.stringify(remote.payload.state);
+    if (localChanged) {
+      applyMergedState(merged);
+      showToast("Synced from your other phone");
+    }
+    setSyncMeta({ updatedAt: Math.max(meta.updatedAt || 0, remote.payload.updatedAt || 0), fileId: remote.fileId });
+    if (remoteChanged) await uploadState(merged, remote.fileId);
+    setSyncStatus("Synced · " + new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }));
+    return localChanged;
+  } finally {
+    syncBusy = false;
   }
-  setSyncMeta({ ...meta, fileId: file.id });
-  return false;
 }
 async function pushSync() {
   if (!getAuthUser() || syncBusy) return;
   syncBusy = true;
   try {
     setSyncStatus("Syncing…");
-    const updatedAt = Date.now();
-    const payload = JSON.stringify({ app: "fav-exp", version: 1, updatedAt, deviceId: deviceId(), state });
-    const meta = syncMeta();
-    let fileId = meta.fileId;
-    if (!fileId) { const f = await findSyncFile(); fileId = f && f.id; }
-    let res;
-    if (fileId) {
-      res = await driveFetch("https://www.googleapis.com/upload/drive/v3/files/" + fileId + "?uploadType=media", {
-        method: "PATCH", headers: { "Content-Type": "application/json" }, body: payload
-      });
-    } else {
-      const boundary = "fav" + Math.random().toString(36).slice(2);
-      const body = "--" + boundary + "\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n" +
-        JSON.stringify({ name: SYNC_FILE_NAME, parents: ["appDataFolder"] }) +
-        "\r\n--" + boundary + "\r\nContent-Type: application/json\r\n\r\n" + payload + "\r\n--" + boundary + "--";
-      res = await driveFetch("https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id", {
-        method: "POST", headers: { "Content-Type": "multipart/related; boundary=" + boundary }, body
-      });
+    // Merge with the cloud copy first, so a stale phone can never
+    // overwrite newer changes (or resurrect deleted items).
+    const remote = await fetchRemotePayload();
+    let toUpload = state;
+    let fileId = syncMeta().fileId;
+    if (remote) {
+      fileId = remote.fileId;
+      const meta = syncMeta();
+      const preferRemote = remote.payload.deviceId !== deviceId() &&
+        (remote.payload.updatedAt || 0) > (meta.updatedAt || 0);
+      toUpload = mergeStates(state, remote.payload.state, preferRemote);
+      if (JSON.stringify(toUpload) !== JSON.stringify(state)) applyMergedState(toUpload);
     }
-    if (!res.ok) throw new Error("Drive upload failed (" + res.status + ")");
-    const saved = await res.json().catch(() => ({}));
-    setSyncMeta({ updatedAt, fileId: saved.id || fileId });
+    await uploadState(toUpload, fileId);
     setSyncStatus("Synced · " + new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }));
   } catch (err) {
     setSyncStatus("Sync paused (" + (err.message || "offline") + ") - will retry");
