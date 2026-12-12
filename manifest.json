@@ -1,0 +1,13 @@
+{
+  "name": "Fav Exp",
+  "short_name": "Fav Exp",
+  "description": "Track. Save. Invest.",
+  "start_url": ".",
+  "scope": ".",
+  "display": "standalone",
+  "background_color": "#0e0e10",
+  "theme_color": "#0e0e10",
+  "icons": [
+    { "src": "icon.png", "sizes": "1024x1024", "type": "image/png", "purpose": "any" }
+  ]
+}
