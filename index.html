@@ -2326,12 +2326,16 @@ function loadState() {
 
 function saveState() {
   localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-  if (!window.__applyingRemote && typeof scheduleSyncPush === "function") scheduleSyncPush();
+  if (!window.__applyingRemote && typeof scheduleSyncPush === "function") {
+    scheduleSyncPush(window.__deletePending ? 300 : undefined);
+    window.__deletePending = false;
+  }
 }
 /* Deletion tombstones: remember what was deleted (and when) so sync
    merge never resurrects it from another phone's older copy. */
 function markDeleted(kind, id) {
   if (!id) return;
+  window.__deletePending = true;
   if (!state._deleted || typeof state._deleted !== "object") state._deleted = {};
   if (!state._deleted[kind]) state._deleted[kind] = {};
   state._deleted[kind][id] = Date.now();
@@ -4772,6 +4776,7 @@ function deviceId() {
 function syncMeta() { try { return JSON.parse(localStorage.getItem(SYNC_META_KEY) || "{}"); } catch { return {}; } }
 function setSyncMeta(m) { localStorage.setItem(SYNC_META_KEY, JSON.stringify(m)); }
 function setSyncStatus(text) {
+  if (!/sync v2/.test(text)) text = text + " · sync v2";
   window.__syncStatusText = text;
   const el = document.getElementById("syncStatus");
   if (el) el.textContent = text;
@@ -4844,12 +4849,12 @@ async function driveFetch(url, opts = {}, retry = true) {
   if (res.status === 401 && retry) { clearDriveToken(); return driveFetch(url, opts, false); }
   return res;
 }
-async function findSyncFile() {
+async function findSyncFiles() {
   const q = encodeURIComponent("name='" + SYNC_FILE_NAME + "'");
-  const res = await driveFetch("https://www.googleapis.com/drive/v3/files?spaces=appDataFolder&q=" + q + "&fields=files(id,modifiedTime)");
+  const res = await driveFetch("https://www.googleapis.com/drive/v3/files?spaces=appDataFolder&q=" + q + "&orderBy=modifiedTime desc&fields=files(id,modifiedTime)");
   if (!res.ok) throw new Error("Drive lookup failed (" + res.status + ")");
   const data = await res.json();
-  return (data.files && data.files[0]) || null;
+  return data.files || [];
 }
 function unionTombstones(a, b) {
   const out = {};
@@ -4933,13 +4938,31 @@ function applyMergedState(merged) {
   refreshAuthUI();
 }
 async function fetchRemotePayload() {
-  const file = await findSyncFile();
-  if (!file) return null;
-  const res = await driveFetch("https://www.googleapis.com/drive/v3/files/" + file.id + "?alt=media");
-  if (!res.ok) throw new Error("Drive download failed (" + res.status + ")");
-  const payload = await res.json();
-  if (!payload || !payload.state) return null;
-  return { fileId: file.id, payload };
+  const files = await findSyncFiles();
+  if (!files.length) return null;
+  // If duplicate sync files ever got created (two phones first-syncing at
+  // once), merge ALL of them so no phone reads a stale copy, then the
+  // next upload cleans the extras up.
+  let mergedPayload = null;
+  for (const file of files) {
+    const res = await driveFetch("https://www.googleapis.com/drive/v3/files/" + file.id + "?alt=media");
+    if (!res.ok) continue;
+    const payload = await res.json().catch(() => null);
+    if (!payload || !payload.state) continue;
+    if (!mergedPayload) {
+      mergedPayload = payload;
+    } else {
+      const preferExisting = (mergedPayload.updatedAt || 0) >= (payload.updatedAt || 0);
+      mergedPayload = {
+        ...mergedPayload,
+        updatedAt: Math.max(mergedPayload.updatedAt || 0, payload.updatedAt || 0),
+        state: mergeStates(mergedPayload.state, payload.state, !preferExisting)
+      };
+    }
+  }
+  if (!mergedPayload) return null;
+  window.__extraSyncFileIds = files.slice(1).map(f => f.id);
+  return { fileId: files[0].id, payload: mergedPayload };
 }
 async function uploadState(stateToUpload, fileId) {
   const updatedAt = Date.now();
@@ -4960,6 +4983,14 @@ async function uploadState(stateToUpload, fileId) {
   }
   if (!res.ok) throw new Error("Drive upload failed (" + res.status + ")");
   const saved = await res.json().catch(() => ({}));
+  // Clean up duplicate sync files now that the merged state is saved.
+  const extras = window.__extraSyncFileIds || [];
+  window.__extraSyncFileIds = [];
+  for (const extraId of extras) {
+    if (extraId && extraId !== (saved.id || fileId)) {
+      driveFetch("https://www.googleapis.com/drive/v3/files/" + extraId, { method: "DELETE" }).catch(() => {});
+    }
+  }
   setSyncMeta({ updatedAt, fileId: saved.id || fileId });
   return updatedAt;
 }
@@ -5014,10 +5045,10 @@ async function pushSync() {
     syncBusy = false;
   }
 }
-function scheduleSyncPush() {
+function scheduleSyncPush(delay) {
   if (!getAuthUser()) return;
   clearTimeout(syncPushTimer);
-  syncPushTimer = setTimeout(() => pushSync(), 2500);
+  syncPushTimer = setTimeout(() => pushSync(), delay === undefined ? 2500 : delay);
 }
 async function initialSync() {
   if (!getAuthUser()) return;
@@ -5030,7 +5061,11 @@ async function initialSync() {
     setSyncStatus("Sync paused (" + (err.message || "offline") + ") - will retry");
   }
 }
-document.addEventListener("visibilitychange", () => { if (!document.hidden) pullSync(false).catch(() => {}); });
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) pullSync(false).catch(() => {});
+  else if (syncPushTimer) { clearTimeout(syncPushTimer); pushSync(); }
+});
+window.addEventListener("pagehide", () => { if (syncPushTimer) { clearTimeout(syncPushTimer); pushSync(); } });
 window.addEventListener("focus", () => pullSync(false).catch(() => {}));
 setInterval(() => { if (!document.hidden) pullSync(false).catch(() => {}); }, 60000);
 
