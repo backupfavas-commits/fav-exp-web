@@ -1454,6 +1454,30 @@
   }
   .theme-seg button.active { background:var(--surface); color:var(--text); box-shadow:0 2px 8px rgba(0,0,0,.12); }
   body.dark-mode .theme-seg button.active { background:#2c2c30; }
+
+  /* ===== SMOOTH TAB PAGER (finger-tracking swipe) ===== */
+  .main-scroll { position:relative; }
+  .tab-panel { will-change:transform, opacity; }
+  .tab-panel.pager-incoming {
+    display:block; position:absolute; top:4px; left:16px; right:16px;
+    pointer-events:none; z-index:2;
+  }
+  .tab-panel.pager-animating {
+    transition:transform .44s cubic-bezier(.22,1,.36,1), opacity .44s ease;
+  }
+  .tab-panel.active > * { animation-duration:.52s; }
+  .tab-panel.active > *:nth-child(2) { animation-delay:.05s; }
+  .tab-panel.active > *:nth-child(3) { animation-delay:.10s; }
+  .tab-panel.active > *:nth-child(4) { animation-delay:.15s; }
+  .tab-panel.active > *:nth-child(5) { animation-delay:.20s; }
+  .tab-panel.active > *:nth-child(6) { animation-delay:.25s; }
+  .tab-panel.active > *:nth-child(n+7) { animation-delay:.30s; }
+  .main-scroll.pager-active .tab-panel.active > * { animation:none; }
+  .nav-btn { transition:flex .44s cubic-bezier(.22,1,.36,1), background-color .3s ease, color .3s ease, transform .12s ease-out; }
+  @media (prefers-reduced-motion: reduce) {
+    .tab-panel.pager-animating { transition-duration:.01s; }
+    .tab-panel.active > * { animation:none; }
+  }
 </style>
 </head>
 <body>
@@ -2629,55 +2653,186 @@ function fmtAlt(sarAmount) {
 }
 
 /* TAB SWITCHING & SWIPE GESTURES */
+let pagerAnimating = false;
+function pagerPanels() {
+  return TAB_ORDER.map(t => document.getElementById(`tab-${t}`));
+}
+function pagerCleanup() {
+  pagerPanels().forEach(p => {
+    p.classList.remove("pager-incoming", "pager-animating");
+    p.style.transform = "";
+    p.style.opacity = "";
+    p.style.top = "";
+  });
+  document.getElementById("mainScroll").classList.remove("pager-active");
+  pagerAnimating = false;
+}
+function pagerSetActive(tab, idx) {
+  activeTabIndex = idx;
+  pagerPanels().forEach((p, i) => p.classList.toggle("active", i === idx));
+  document.querySelectorAll(".nav-btn").forEach(b => b.classList.toggle("active", b.dataset.tab === tab));
+  const slider = document.getElementById("navSlider");
+  if (slider) slider.style.transform = `translateX(${idx * 100}%)`;
+  document.getElementById("chatFab").classList.toggle("hidden-fab", tab !== "summary");
+  document.getElementById("mainScroll").scrollTop = 0;
+}
 function switchTab(tab, idx) {
   if (idx === undefined) idx = TAB_ORDER.indexOf(tab);
   if (idx < 0) idx = 0;
-  if (idx === activeTabIndex && document.getElementById(`tab-${tab}`).classList.contains("active")) return;
-  const dirClass = idx > activeTabIndex ? "slide-from-right" : "slide-from-left";
-  activeTabIndex = idx;
+  if (pagerAnimating) return;
+  const panels = pagerPanels();
+  if (idx === activeTabIndex && panels[idx].classList.contains("active")) return;
+  const from = activeTabIndex;
+  const dir = idx > from ? 1 : -1;
+  const scrollArea = document.getElementById("mainScroll");
+  const width = scrollArea.clientWidth || window.innerWidth;
   haptic(10);
   renderAll();
-
-  document.querySelectorAll(".tab-panel").forEach(p => {
-    p.classList.remove("active", "slide-from-right", "slide-from-left");
+  pagerAnimating = true;
+  scrollArea.classList.add("pager-active");
+  const current = panels[from];
+  const target = panels[idx];
+  target.classList.add("active", "pager-incoming");
+  target.style.top = (scrollArea.scrollTop + 4) + "px";
+  target.style.transform = `translateX(${dir * Math.min(width, 480)}px)`;
+  target.style.opacity = "0.4";
+  current.style.transform = "translateX(0px)";
+  current.style.opacity = "1";
+  // Force layout so the transition runs from the starting positions.
+  void target.offsetWidth;
+  current.classList.add("pager-animating");
+  target.classList.add("pager-animating");
+  requestAnimationFrame(() => {
+    current.style.transform = `translateX(${-dir * Math.min(width, 480) * 0.92}px)`;
+    current.style.opacity = "0.25";
+    target.style.transform = "translateX(0px)";
+    target.style.opacity = "1";
   });
-  const target = document.getElementById(`tab-${tab}`);
-  target.classList.add("active", dirClass);
-
-  document.querySelectorAll(".nav-btn").forEach(b => b.classList.toggle("active", b.dataset.tab === tab));
-  document.getElementById("navSlider").style.transform = `translateX(${idx * 100}%)`;
-  document.getElementById("chatFab").classList.toggle("hidden-fab", tab !== "summary");
-  document.getElementById("mainScroll").scrollTop = 0;
+  setTimeout(() => {
+    pagerSetActive(tab, idx);
+    pagerCleanup();
+  }, 460);
 }
 
 function setupSwipeNavigation() {
   const scrollArea = document.getElementById("mainScroll");
-  let startX = 0, startY = 0, startTime = 0, tracking = false;
+  let startX = 0, startY = 0, lastX = 0, lastTime = 0, velocity = 0;
+  let tracking = false, dragging = false, dragDir = 0, incoming = null, current = null, width = 0, crossed = false;
+
+  function prepareIncoming(dir) {
+    // dir: +1 = next tab (swipe left), -1 = previous tab (swipe right)
+    const targetIdx = activeTabIndex + dir;
+    const panels = pagerPanels();
+    current = panels[activeTabIndex];
+    if (targetIdx < 0 || targetIdx >= TAB_ORDER.length) { incoming = null; return; }
+    incoming = panels[targetIdx];
+    incoming.classList.add("active", "pager-incoming");
+    incoming.style.top = (scrollArea.scrollTop + 4) + "px";
+    incoming.style.transform = `translateX(${dir * width}px)`;
+    incoming.style.opacity = "0.4";
+  }
+  function clearIncoming() {
+    if (incoming) {
+      incoming.classList.remove("active", "pager-incoming", "pager-animating");
+      incoming.style.transform = "";
+      incoming.style.opacity = "";
+      incoming = null;
+    }
+  }
 
   scrollArea.addEventListener("touchstart", (e) => {
-    if (e.touches.length !== 1) return;
+    if (e.touches.length !== 1 || pagerAnimating) return;
     if (document.querySelector(".modal-backdrop.open") || document.getElementById("chatScreen").classList.contains("open")) return;
-    startX = e.touches[0].clientX;
+    startX = lastX = e.touches[0].clientX;
     startY = e.touches[0].clientY;
-    startTime = Date.now();
+    lastTime = Date.now();
+    velocity = 0;
     tracking = true;
+    dragging = false;
+    dragDir = 0;
+    crossed = false;
+    width = scrollArea.clientWidth || window.innerWidth;
   }, { passive: true });
 
-  scrollArea.addEventListener("touchend", (e) => {
-    if (!tracking || e.changedTouches.length !== 1) return;
-    tracking = false;
-    const dx = e.changedTouches[0].clientX - startX;
-    const dy = e.changedTouches[0].clientY - startY;
-    const dt = Date.now() - startTime;
+  scrollArea.addEventListener("touchmove", (e) => {
+    if (!tracking || e.touches.length !== 1) return;
+    const x = e.touches[0].clientX;
+    const y = e.touches[0].clientY;
+    const dx = x - startX;
+    const dy = y - startY;
+    const now = Date.now();
+    if (now > lastTime) velocity = (x - lastX) / (now - lastTime);
+    lastX = x; lastTime = now;
 
-    if (Math.abs(dx) > 55 && Math.abs(dx) > Math.abs(dy) * 1.4 && dt < 700) {
-      if (dx < 0 && activeTabIndex < TAB_ORDER.length - 1) {
-        switchTab(TAB_ORDER[activeTabIndex + 1], activeTabIndex + 1);
-      } else if (dx > 0 && activeTabIndex > 0) {
-        switchTab(TAB_ORDER[activeTabIndex - 1], activeTabIndex - 1);
-      }
+    if (!dragging) {
+      if (Math.abs(dx) < 12 || Math.abs(dx) < Math.abs(dy) * 1.2) return;
+      dragging = true;
+      dragDir = dx < 0 ? 1 : -1;
+      scrollArea.classList.add("pager-active");
+      prepareIncoming(dragDir);
     }
-  }, { passive: true });
+    // Direction changed mid-drag: swap the incoming panel.
+    const dir = dx < 0 ? 1 : -1;
+    if (dir !== dragDir && Math.abs(dx) > 24) {
+      clearIncoming();
+      dragDir = dir;
+      prepareIncoming(dragDir);
+    }
+    e.preventDefault();
+    const progress = Math.min(Math.abs(dx) / width, 1);
+    if (!crossed && progress > 0.22) { crossed = true; haptic(6); }
+    if (crossed && progress <= 0.22) crossed = false;
+    if (incoming) {
+      current.style.transform = `translateX(${dx}px) scale(${1 - progress * 0.02})`;
+      current.style.opacity = String(1 - progress * 0.35);
+      incoming.style.transform = `translateX(${dx + dragDir * width}px)`;
+      incoming.style.opacity = String(0.4 + progress * 0.6);
+    } else {
+      // Edge resistance when there is no tab that way.
+      current.style.transform = `translateX(${dx * 0.32}px)`;
+      current.style.opacity = "1";
+    }
+  }, { passive: false });
+
+  function endDrag(e) {
+    if (!tracking) return;
+    tracking = false;
+    if (!dragging) return;
+    dragging = false;
+    const dx = (e.changedTouches && e.changedTouches[0] ? e.changedTouches[0].clientX : lastX) - startX;
+    const targetIdx = activeTabIndex + dragDir;
+    const shouldSwitch = incoming && targetIdx >= 0 && targetIdx < TAB_ORDER.length &&
+      (Math.abs(dx) > width * 0.22 || Math.abs(velocity) > 0.45);
+    pagerAnimating = true;
+    if (current) current.classList.add("pager-animating");
+    if (incoming) incoming.classList.add("pager-animating");
+    requestAnimationFrame(() => {
+      if (shouldSwitch) {
+        current.style.transform = `translateX(${-dragDir * width * 0.92}px)`;
+        current.style.opacity = "0.25";
+        incoming.style.transform = "translateX(0px)";
+        incoming.style.opacity = "1";
+      } else {
+        if (current) { current.style.transform = "translateX(0px)"; current.style.opacity = "1"; }
+        if (incoming) {
+          incoming.style.transform = `translateX(${dragDir * width}px)`;
+          incoming.style.opacity = "0.4";
+        }
+      }
+    });
+    setTimeout(() => {
+      if (shouldSwitch) {
+        haptic(10);
+        renderAll();
+        pagerSetActive(TAB_ORDER[targetIdx], targetIdx);
+      }
+      pagerCleanup();
+      incoming = null;
+      current = null;
+    }, 460);
+  }
+  scrollArea.addEventListener("touchend", endDrag, { passive: true });
+  scrollArea.addEventListener("touchcancel", endDrag, { passive: true });
 }
 
 function toggleDisplayCurrency() {
