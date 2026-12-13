@@ -3533,13 +3533,37 @@ function saveSettings() {
   showToast("AI Settings saved");
 }
 
-function exportBackup() {
-  const blob = new Blob([JSON.stringify(state, null, 2)], { type: "application/json" });
-  const a = document.createElement("a");
-  a.href = URL.createObjectURL(blob);
-  a.download = `fav-exp-backup-${todayStr()}.json`;
-  a.click();
-  showToast("Backup exported");
+async function exportBackup() {
+  const json = JSON.stringify(state, null, 2);
+  const fileName = `fav-exp-backup-${todayStr()}.json`;
+  const blob = new Blob([json], { type: "application/json" });
+  // Native/share path first (Android WebView often ignores blob downloads).
+  try {
+    const file = new File([blob], fileName, { type: "application/json" });
+    if (navigator.canShare && navigator.canShare({ files: [file] })) {
+      await navigator.share({ files: [file], title: "Fav Exp backup" });
+      showToast("Backup shared");
+      return;
+    }
+  } catch (err) {
+    if (err && err.name === "AbortError") return;
+  }
+  try {
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = fileName;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    showToast("Backup exported - check Downloads");
+  } catch (err) {
+    try {
+      await navigator.clipboard.writeText(json);
+      showToast("Backup copied to clipboard");
+    } catch (e) {
+      showToast("Export failed - data is safe in Google sync");
+    }
+  }
 }
 function importBackup(event) {
   const file = event.target.files[0];
@@ -3630,6 +3654,16 @@ function updateChatEngineLabel() {
   document.getElementById("chatEngineLabel").textContent = txt;
 }
 
+function renderChatMarkdown(text) {
+  let html = escapeHtml(text || "");
+  html = html.replace(/`([^`]+)`/g, "<code>$1</code>");
+  html = html.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+  html = html.replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<em>$2</em>");
+  html = html.split("\n").map(line =>
+    /^\s*[-•]\s+/.test(line) ? "• " + line.replace(/^\s*[-•]\s+/, "") : line
+  ).join("<br/>");
+  return html;
+}
 function renderChat(isTyping = false) {
   const body = document.getElementById("chatMessages");
   body.innerHTML = state.chatHistory.map((m, idx) => {
@@ -3669,7 +3703,7 @@ function renderChat(isTyping = false) {
       <div class="bubble-wrap ${m.role}">
         <div class="bubble">
           ${m.image ? `<img class="chat-thumb" src="${m.image}" alt="Receipt" />` : ""}
-          ${escapeHtml(m.text).replace(/\n/g, "<br/>")}
+          ${renderChatMarkdown(m.text)}
           ${cardsHtml}
         </div>
       </div>
@@ -4033,6 +4067,7 @@ async function executeActions(actions) {
       if (existing) {
         if (act.current !== undefined) existing.current = current;
         if (act.target !== undefined) existing.target = target;
+        existing._updatedAt = Date.now();
         mutated = true;
         messages.push(`Updated savings goal "${existing.name}" (${fmtMoney(existing.current)} / ${fmtMoney(existing.target)}).`);
         cards.push({
@@ -4060,7 +4095,10 @@ async function executeActions(actions) {
     }
 
     else if (type === "update_savings") {
-      const g = findSavingsGoal(act.name);
+      let g = findSavingsGoal(act.name);
+      if (!g && state.savings.length && /^(it|that|this|goal|that goal|this goal|savings?|)$/i.test(String(act.name || "").trim())) {
+        g = [...state.savings].sort((a, b) => (b._updatedAt || 0) - (a._updatedAt || 0))[0];
+      }
       if (!g) {
         messages.push(`Savings goal "${act.name}" not found.`);
         continue;
@@ -4072,6 +4110,7 @@ async function executeActions(actions) {
       if (act.current !== undefined && !isNaN(Number(act.current))) g.current = Number(act.current);
       if (act.target !== undefined && Number(act.target) > 0) g.target = Number(act.target);
       if (act.emoji) g.emoji = act.emoji;
+      g._updatedAt = Date.now();
       mutated = true;
       const pct = g.target > 0 ? Math.round((g.current / g.target) * 100) : 0;
       messages.push(`Updated "${g.name}": ${fmtMoney(g.current)} of ${fmtMoney(g.target)} (${pct}%).`);
@@ -4300,12 +4339,29 @@ function parseSingleLocalClause(clause) {
   m = text.match(/(?:create|add|new)\s+savings?\s+goal\s+(.+?)\s+(?:target|goal|of)\s+(\d+(?:\.\d+)?)\s*(sar|inr)?/i);
   if (m) return { action: "add_savings", name: m[1].trim(), target: parseFloat(m[2]), current: 0 };
 
-  // Savings goals: deposit / withdraw
-  m = text.match(/(?:add|deposit|save)\s+(\d+(?:\.\d+)?)\s*(sar|inr)?\s+(?:to|into)\s+(.+)$/i);
-  if (m) return { action: "update_savings", add_amount: parseFloat(m[1]), currency: (m[2] || "SAR").toUpperCase(), name: m[3].trim() };
-
-  m = text.match(/(?:withdraw|remove|take)\s+(\d+(?:\.\d+)?)\s*(sar|inr)?\s+from\s+(.+)$/i);
-  if (m) return { action: "update_savings", add_amount: -parseFloat(m[1]), currency: (m[2] || "SAR").toUpperCase(), name: m[3].trim() };
+  // Savings goals: deposit / withdraw (supports "riyals", "in", and pronouns like "in it")
+  const currencyOf = (c) => /inr|rs|rupee/i.test(c || "") ? "INR" : "SAR";
+  const resolveGoalName = (raw) => {
+    const name = String(raw || "").trim().replace(/\s+goal$/i, "");
+    if (/^(it|that|this|goal|that goal|this goal|savings?|)$/i.test(name) && state.savings.length) {
+      return [...state.savings].sort((a, b) => (b._updatedAt || 0) - (a._updatedAt || 0))[0].name;
+    }
+    return name;
+  };
+  m = text.match(/(?:add|deposit|save|put)\s+(\d+(?:\.\d+)?)\s*(sar|inr|riyals?|rs|rupees?)?\s+(?:to|into|in)\s+(.+)$/i);
+  if (m) {
+    const goalName = resolveGoalName(m[3]);
+    if (findSavingsGoal(goalName)) {
+      return { action: "update_savings", add_amount: parseFloat(m[1]), currency: currencyOf(m[2]), name: goalName };
+    }
+  }
+  m = text.match(/(?:withdraw|remove|take)\s+(\d+(?:\.\d+)?)\s*(sar|inr|riyals?|rs|rupees?)?\s+from\s+(.+)$/i);
+  if (m) {
+    const goalName = resolveGoalName(m[3]);
+    if (findSavingsGoal(goalName)) {
+      return { action: "update_savings", add_amount: -parseFloat(m[1]), currency: currencyOf(m[2]), name: goalName };
+    }
+  }
 
   // Delete / Undo expense
   if (/(?:delete|remove|undo)\s+(?:the\s+)?(?:last|latest|recent)\s*(?:expense|item|entry)?/i.test(lower)) {
@@ -4451,7 +4507,8 @@ Supported action objects:
 - {"action":"switch_tab","tab":"summary|savings|budget"}
 - {"action":"export_backup"}
 
-You can chain multiple actions in the "actions" array in a single turn. If the user only asks a question (no app change needed), answer concisely without a JSON block.`;
+You can chain multiple actions in the "actions" array in a single turn. If the user only asks a question (no app change needed), answer concisely without a JSON block.
+IMPORTANT CONTEXT RULE: The recent conversation is provided. Pronouns like "it", "that", "this" refer to the most recently discussed item. Example: if a savings goal was just created or mentioned and the user says "add 1000 riyals in it", that is an update_savings deposit into that goal, NOT an expense. "Riyals" means SAR. Never log an expense for money being added into a savings goal.`;
 }
 
 function extractActionsFromLLM(rawReply) {
@@ -4500,6 +4557,12 @@ async function discoverGroqModels(key) {
   }
 }
 
+function recentChatTurns(limit) {
+  // chatHistory already includes the current user message at the end.
+  return (state.chatHistory || []).slice(0, -1).slice(-(limit || 10))
+    .filter(m => m && m.text)
+    .map(m => ({ role: m.role === "user" ? "user" : "assistant", content: String(m.text).slice(0, 600) }));
+}
 async function callGroqAPI(userText, systemPrompt) {
   const key = state.settings.groqKey;
   const preferred = state.settings.groqModel || "openai/gpt-oss-120b";
@@ -4519,6 +4582,7 @@ async function callGroqAPI(userText, systemPrompt) {
           temperature: 0.2,
           messages: [
             { role: "system", content: systemPrompt },
+            ...recentChatTurns(10),
             { role: "user", content: userText }
           ]
         })
@@ -4562,7 +4626,9 @@ async function discoverGeminiModels(key) {
 async function callGeminiAPI(userText, systemPrompt, imgObj) {
   const key = state.settings.geminiKey;
   const preferred = state.settings.geminiModel || "gemini-4-hydrogen";
-  const parts = [{ text: systemPrompt + "\n\nUser: " + (userText || "Extract the expense from this receipt image and log it.") }];
+  const transcript = recentChatTurns(10)
+    .map(m => (m.role === "user" ? "User: " : "Fav AI: ") + m.content).join("\n");
+  const parts = [{ text: systemPrompt + (transcript ? "\n\nRecent conversation:\n" + transcript : "") + "\n\nUser: " + (userText || "Extract the expense from this receipt image and log it.") }];
   if (imgObj) {
     parts.push({ inline_data: { mime_type: imgObj.mimeType, data: imgObj.base64 } });
   }
